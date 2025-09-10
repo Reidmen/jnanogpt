@@ -54,7 +54,7 @@ Metrics = dict[str, tuple[jax.Array, ...]]
 
 
 def create_named_sharding(mesh, args: tuple[str | None, ...]):
-  return NamedSharding(mesh, PartitionSpec(args))
+  return NamedSharding(mesh, P(args))
 
 
 ## Model
