@@ -40,10 +40,9 @@ import flax.core
 import jax
 import jax.numpy as jnp
 import jax.tree_util as tree_util
-from jax.sharding import PartitionSpec, NamedSharding
+from jax.sharding import PartitionSpec as P, NamedSharding
 import flax
 import optax
-import tensorflow as tf
 from flax.training import train_state as flax_train_state
 import flax.struct as fstruct
 import flax.linen as nnx
@@ -55,7 +54,7 @@ Metrics = dict[str, tuple[jax.Array, ...]]
 
 
 def create_named_sharding(mesh, args: tuple[str | None, ...]):
-  return NamedSharding(mesh, PartitionSpec(args))
+  return NamedSharding(mesh, P(args))
 
 
 ## Model
@@ -248,7 +247,7 @@ class MLP(nnx.Module):
       nnx.Dense, axis_name=self.cfg.data_axis_name, min_weight_size=self.cfg.min_weight_size
     )
     x = dense_module(features=self.cfg.mlp_expansion * hidden_size, dtype=self.cfg.dtype, name="c_fc")(x)
-    x = nnx.gelu(x, approximate=True) # TODO  x = nnx.silu(x1) * x2
+    x = nnx.gelu(x, approximate=True)  # TODO  x = nnx.silu(x1) * x2
     x = dense_module(features=self.cfg.embed_size, dtype=self.cfg.dtype, name="c_proj")(x)
     x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
     return x
@@ -291,7 +290,7 @@ class GPTModel(nnx.Module):
     tok_embed = wte(idx)  # (batch_size, seq_len, num_embed)
     x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(tok_embed + pos_embed)
     # TODO: nnx.scan
-    attn_mask = nnx.make_causal_mask(idx, dtype=jnp.bool) # (batch_size, 1, seq_len, seq_len) - MHA
+    attn_mask = nnx.make_causal_mask(idx, dtype=jnp.bool)  # (batch_size, 1, seq_len, seq_len) - MHA
     for i in range(self.cfg.num_layers):
       x = TransformerBlock(self.cfg, name=f"block_{i}")(x, attn_mask)
     x = nnx.LayerNorm(self.cfg.epsilon, dtype=self.cfg.dtype, name="ln_f")(x)
@@ -449,53 +448,45 @@ def contruct_optimizer(cfg: TrainConfig):
   return optimizer
 
 
+def shard_init_train_state(
+  model: nnx.Module, optimizer: Any, init_train_state: Callable[..., Any], cfg: Config, out_specs: P | tuple[P, ...], mesh: jax.sharding.Mesh, check_vma: bool = False
+) -> Callable:
+  return jax.shard_map(
+    partial(init_train_state, model=model, optimizer=optimizer),
+    in_specs=(P(), P(cfg.model.data_axis_name)),
+    out_specs=out_specs,
+    mesh=mesh,
+    check_vma=check_vma,  # We will use XLA automatic sharding, USE CAREFULLY
+  )
+
+def get_specs_train_state(
+  sharded_init_fn: Callable, rng: jax.Array, inputs: jax.Array
+) -> Any:  # sharded_init_fn MUST have args rng, inputs
+  state_eval_shapes = jax.eval_shape(sharded_init_fn, rng, inputs)
+  state_specs = nnx.get_partition_spec(state_eval_shapes)
+  return state_specs
+
+def shard_train_step(train_step: Callable, cfg: Config, state_specs: Pytree, mesh: jax.sharding.Mesh) -> Callable:
+  return jax.shard_map(
+      partial(train_step, cfg=cfg),
+      in_specs=(state_specs, P(), P(cfg.model.data_axis_name)),
+      out_specs=(state_specs, P()),
+      mesh=mesh,
+      check_vma=False,
+    ) 
+
+def get_model_size(params: Pytree) -> int | jax.Array:
+  params_size = jax.tree_util.tree_map(lambda x: x.size, jax.device_get(params))
+  model_size =jax.tree_util.tree_reduce(lambda a, b: a + b, params_size)
+  print(f"FSDP Model size: {model_size}")
+  return model_size
+
+
 # Tests
 from pprint import pprint
 from pathlib import Path
 import orbax.checkpoint as ocp
 import tiktoken
-
-
-def test_model():
-  key = jax.random.PRNGKey(64)
-  rng, input_rng, model_rng = jax.random.split(key, 3)
-  cfg = ModelConfig(vocab_size=256, num_layers=4, embed_size=128, train=False)  # type: ignore
-  train_cfg = TrainConfig()
-  gpt_model = GPTModel(cfg=cfg)
-  batch_size, seq_len = 8, 32
-  init_input = jax.random.randint(input_rng, (batch_size, seq_len), minval=0, maxval=cfg.vocab_size)
-  mesh = jax.make_mesh((8,), axis_names=(cfg.data_axis_name,))
-  optimizer = contruct_optimizer(train_cfg)
-  init_fsdp_fn = jax.shard_map(
-    partial(init_train_state, model=gpt_model, optimizer=optimizer),
-    in_specs=(PartitionSpec(), PartitionSpec(cfg.data_axis_name)),
-    out_specs=PartitionSpec(),
-    mesh=mesh,
-    check_vma=False,
-  )
-  state_fsdp_shapes = jax.eval_shape(init_fsdp_fn, model_rng, init_input)
-  state_fsdp_specs = nnx.get_partition_spec(state_fsdp_shapes)
-  print(f"RNG {state_fsdp_specs.rng}\nParameters & Optimizer")
-  pprint(state_fsdp_specs.params)
-  pprint(state_fsdp_specs.opt_state)
-
-  init_fsdp_fn = jax.jit(
-    jax.shard_map(
-      partial(init_train_state, model=gpt_model, optimizer=optimizer),
-      in_specs=(PartitionSpec(), PartitionSpec(cfg.data_axis_name)),
-      out_specs=state_fsdp_specs,
-      mesh=mesh,
-      check_vma=True,
-    )
-  )
-  state_fsdp = init_fsdp_fn(model_rng, init_input)
-  print("FSDP Parameter shape per-layer")
-  pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(state_fsdp.params)))
-  print("FSDP parameter size per-layer")
-  params_size = jax.tree_util.tree_map(lambda x: x.size, jax.device_get(state_fsdp.params))
-  pprint(params_size)
-  print("FSDP Model size")
-  print(jax.tree_util.tree_reduce(lambda a, b: a + b, params_size))
 
 
 def test_train():
@@ -507,8 +498,8 @@ def test_train():
   )
   # Full sharding via shard_module_params
   model_shard_module = shard_module_params(
-      GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
-    )
+    GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
+  )
   gpt_model = model_shard_module(cfg=cfg.model)
   batch_size, seq_len = 16, 32
   init_inputs = jax.random.randint(input_rng, (batch_size, seq_len), minval=0, maxval=cfg.model.vocab_size)
@@ -518,45 +509,19 @@ def test_train():
   )
   mesh = jax.make_mesh((8,), axis_names=(cfg.model.data_axis_name,))
   optimizer = contruct_optimizer(cfg.train)
-  init_fsdp_fn = jax.shard_map(
-    partial(init_train_state, model=gpt_model, optimizer=optimizer),
-    in_specs=(PartitionSpec(), PartitionSpec(cfg.model.data_axis_name)),
-    out_specs=PartitionSpec(),
-    mesh=mesh,
-    check_vma=False,
-  )
-  state_fsdp_shapes = jax.eval_shape(init_fsdp_fn, model_rng, batch.inputs)
-  state_fsdp_specs = nnx.get_partition_spec(state_fsdp_shapes)
-  print(f"RNG {state_fsdp_specs.rng}")
-  print("Parameters")
-  pprint(state_fsdp_specs.params, indent=1)
-  # print("Optimizer")
-  # pprint(state_fsdp_specs.opt_state[1][0])
-
-  init_fsdp_fn = jax.jit(
-    jax.shard_map(
-      partial(init_train_state, model=gpt_model, optimizer=optimizer),
-      in_specs=(PartitionSpec(), PartitionSpec(cfg.model.data_axis_name)),
-      out_specs=state_fsdp_specs,
-      mesh=mesh,
-      check_vma=True,
-    )
-  )
+  init_fsdp_fn = shard_init_train_state(gpt_model, optimizer, init_train_state, cfg, P(), mesh)
+  state_fsdp_specs = get_specs_train_state(init_fsdp_fn, model_rng, batch.inputs)
+  # Updating the out_specs 
+  init_fsdp_fn = shard_init_train_state(gpt_model, optimizer, init_train_state, cfg, state_fsdp_specs, mesh, check_vma=True)
   state_fsdp = init_fsdp_fn(model_rng, batch.inputs)
-  print("Parameters shapes")
-  pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(state_fsdp.params)))
-
+  # print("Parameters shapes")
+  # pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(state_fsdp.params)))
   params_size = jax.tree_util.tree_map(lambda x: x.size, jax.device_get(state_fsdp.params))
   print(f"FSDP Model size: {jax.tree_util.tree_reduce(lambda a, b: a + b, params_size)}")
 
+  sharded_train_step = shard_train_step(train_step, cfg, state_fsdp_specs, mesh)
   train_step_fsdp_fn = jax.jit(
-    jax.shard_map(
-      partial(train_step, cfg=cfg),
-      in_specs=(state_fsdp_specs, PartitionSpec(), PartitionSpec(cfg.model.data_axis_name)),
-      out_specs=(state_fsdp_specs, PartitionSpec()),
-      mesh=mesh,
-      check_vma=False,
-    ),
+    sharded_train_step,
     donate_argnames=("state", "metrics"),
     static_argnames=("cfg",),
   )
@@ -592,6 +557,8 @@ def test_inference():
     model=ModelConfig(vocab_size=128, num_layers=4, embed_size=64, train=False),  # type: ignore
     train=TrainConfig(),  # type: ignore
   )
+  
+  # Setup batch and mesh
   batch_size, seq_len = cfg.model.batch_size, cfg.model.seq_len
   init_inputs = jax.random.randint(input_rng, (batch_size, seq_len), minval=0, maxval=cfg.model.vocab_size)
   batch = Batch(
@@ -599,60 +566,63 @@ def test_inference():
     labels=jnp.pad(init_inputs[:, :-1], ((0, 0), (1, 0))),  # type: ignore
   )
   mesh = jax.make_mesh((8,), axis_names=(cfg.model.data_axis_name,))
+  
+  # Initialize model with sharding
   model_shard_module = shard_module_params(
-      GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
-    )
-  gpt_model = model_shard_module(cfg=cfg.model) # GPTModel will not shard fully
-  init_params_fn = jax.shard_map(
-    partial(init_params, model=gpt_model),
-    in_specs=(PartitionSpec(), PartitionSpec(cfg.model.data_axis_name)),
-    out_specs=PartitionSpec(),
-    mesh=mesh,
-    check_vma=False,
+    GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
   )
-  params_fsdp_shapes = jax.eval_shape(init_params_fn, model_rng, batch.inputs)
-  params_fsdp_specs = nnx.get_partition_spec(params_fsdp_shapes)
+  gpt_model = model_shard_module(cfg=cfg.model)
+  
+  # Use consistent initialization pattern with training
+  optimizer = contruct_optimizer(cfg.train)  # Dummy optimizer for consistent interface
+  init_fsdp_fn = shard_init_train_state(gpt_model, optimizer, init_train_state, cfg, P(), mesh)
+  state_fsdp_specs = get_specs_train_state(init_fsdp_fn, model_rng, batch.inputs)
+  
+  # Update with proper specs and initialize
+  init_fsdp_fn = shard_init_train_state(gpt_model, optimizer, init_train_state, cfg, state_fsdp_specs, mesh, check_vma=True)
+  state_fsdp = init_fsdp_fn(model_rng, batch.inputs)
+  
   print("Parameters")
-  pprint(params_fsdp_specs, indent=1)
-  init_params_fn = jax.shard_map(
-    partial(init_params, model=gpt_model),
-    in_specs=(PartitionSpec(), PartitionSpec(cfg.model.data_axis_name)),
-    out_specs=params_fsdp_specs,
-    mesh=mesh,
-    check_vma=True,
-  )
-  params_fsdp = init_params_fn(model_rng, batch.inputs)  # type: ignore
+  pprint(nnx.get_partition_spec(state_fsdp.params), indent=1)
   print("Parameters shapes")
-  pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(params_fsdp)))
+  pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(state_fsdp.params)))
 
   def run_inference(params, inputs):
     model_shard_module = shard_module_params(
       GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
     )
     InferenceModel = nnx.map_variables(
-      model_shard_module, trans_in_fn=partial(gather_params, axis_name=cfg.model.data_axis_name), mapped_collections="params"
-    ) # Full sharding must replace GPTModel by shard_module_params(GPTModel...)
+      model_shard_module,
+      trans_in_fn=partial(gather_params, axis_name=cfg.model.data_axis_name),
+      mapped_collections="params",
+    )
     inference_instance = InferenceModel(cfg=cfg.model)
     return inference_instance.apply({"params": params}, inputs)
 
+  # Create inference function using consistent sharding pattern
   inference_fn = jax.jit(
     jax.shard_map(
       run_inference,
-      in_specs=(params_fsdp_specs, PartitionSpec(cfg.model.data_axis_name)),
-      out_specs=PartitionSpec(cfg.model.data_axis_name),
+      in_specs=(nnx.get_partition_spec(state_fsdp.params), P(cfg.model.data_axis_name)),
+      out_specs=P(cfg.model.data_axis_name),
       mesh=mesh,
       check_vma=True,
     )
   )
-  params_ckpt = restore_model_state(params_template=params_fsdp)
+  
+  # Load checkpoint and run inference
+  params_ckpt = restore_model_state(params_template=state_fsdp.params)
   logits = inference_fn(params_ckpt, batch.inputs)
   print("Logits shape:", logits.shape)
+  
+  # Generate text
   prompt = "Once upon a time"
   tokenizer, encoded_prompt = encode_prompt(prompt, "gpt2")
   print(f"{prompt=}\n{encoded_prompt=}\nGenerating text....")
   generate_text_fn = partial(generate_text, cfg=cfg)
   response = generate_text_fn(inference_fn, params_ckpt, encoded_prompt, tokenizer)
   print(f"Final completion:\n{response}")
+
 
 # Encoding + Decoding
 def save_model_state(state: TrainState, path: str = "./checkpoints"):
@@ -665,7 +635,7 @@ def save_model_state(state: TrainState, path: str = "./checkpoints"):
 def restore_model_state(params_template: Pytree, path: str = "./checkpoints") -> Pytree:
   checkpointer = ocp.PyTreeCheckpointer()
   params = checkpointer.restore(Path(path).absolute(), item=params_template)
-  return params 
+  return params
 
 
 def encode_prompt(prompt: str, model_name: str = "gpt2"):
@@ -680,15 +650,15 @@ def sample_from_top_k(rng: jax.Array, logits: jax.Array, k: int = 20) -> jax.Arr
 
 
 def generate_text(
-    inference_fn: Callable,
-    params: Pytree,
-    start_tokens: list[int],
-    tokenizer: tiktoken.Encoding,
-    cfg: Config,
-    max_num_tokens: int = 32 
+  inference_fn: Callable,
+  params: Pytree,
+  start_tokens: list[int],
+  tokenizer: tiktoken.Encoding,
+  cfg: Config,
+  max_num_tokens: int = 32,
 ) -> str:
   generated = []
-  eot = tokenizer.encode('<|endoftext|>', allowed_special={'<|endoftext|>'})[0] 
+  eot = tokenizer.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})[0]
   batch_size, seq_len = cfg.model.batch_size, cfg.model.seq_len
   rng = jax.random.PRNGKey(cfg.seed)
   for _ in range(max_num_tokens):
@@ -696,10 +666,10 @@ def generate_text(
     sample_index = len(current_tokens) - 1
     if sample_index >= seq_len:
       break
-    pad_amount= [0] * (seq_len - len(current_tokens))
+    pad_amount = [0] * (seq_len - len(current_tokens))
     padded_tokens = jnp.array(current_tokens + pad_amount)[None, :]
     batch = jnp.broadcast_to(padded_tokens, (batch_size, seq_len))
-    next_logits = inference_fn(params, batch) # (batch_size, seq_len, embed_size)
+    next_logits = inference_fn(params, batch)  # (batch_size, seq_len, embed_size)
     rng, sample_rng = jax.random.split(rng)
     next_token = sample_from_top_k(sample_rng, next_logits[0][sample_index])
     if next_token == eot:
@@ -711,6 +681,5 @@ def generate_text(
 
 
 if __name__ == "__main__":
-  # test_model()
-  test_train()
+  # test_train()
   test_inference()
