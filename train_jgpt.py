@@ -32,9 +32,6 @@ print(f"XLA flags: {os.environ.get('XLA_FLAGS', '')}")
 
 
 from typing import Any, Callable
-import flax.jax_utils
-import flax.training
-import flax.training.checkpoints
 import flax.core
 import jax
 import jax.numpy as jnp
@@ -42,9 +39,9 @@ import jax.tree_util as tree_util
 from jax.sharding import PartitionSpec, NamedSharding
 import flax
 import optax
-import tensorflow as tf
+import tensorflow as tf # type: ignore
 from flax.training import train_state as flax_train_state
-import flax.linen as nnx
+import flax.linen as nn
 import dataclasses
 
 Pytree = Any
@@ -117,7 +114,7 @@ class Batch:
 
 
 def accumulate_gradients_loop(
-  state: TrainState, batch: Batch, loss_fn: Callable, num_minbatches: int, rng: jax.random.PRNGKey
+  state: TrainState, batch: Batch, loss_fn: Callable, num_minbatches: int, rng: jax.Array
 ) -> tuple[Pytree, Metrics]:
   batch_size = batch.inputs.shape[0]
   minibatch_size = batch_size // num_minbatches
@@ -143,7 +140,7 @@ def accumulate_gradients_loop(
 
 
 def accumulated_gradients_scan(
-  state: TrainState, batch: Batch, loss_fn: Callable, num_minbatches: int, rng: jax.random.PRNGKey
+  state: TrainState, batch: Batch, loss_fn: Callable, num_minbatches: int, rng: jax.Array
 ) -> tuple[Pytree, Metrics]:
   batch_size = batch.inputs.shape[0]
   minibatch_size = batch_size // num_minbatches
@@ -175,7 +172,7 @@ def accumulated_gradients_scan(
 def accumulate_gradients(
   state: TrainState,
   batch: Batch,
-  rng: jax.random.PRNGKey,
+  rng: jax.Array,
   num_minbatches: int,
   loss_fn: Callable,
   use_scan: bool = False,
@@ -213,78 +210,78 @@ def dot_product_attention(
   return attn_ret
 
 
-class AttentionBlock(nnx.Module):
+class AttentionBlock(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array, mask: jax.Array):
     batch_size, seq_len, hidden_dim = x.shape
     assert hidden_dim % self.cfg.head_dim == 0
     num_heads = hidden_dim // self.cfg.head_dim
-    qkv = nnx.Dense(features=3 * hidden_dim, dtype=self.cfg.dtype, name="c_attn")(x)
+    qkv = nn.Dense(features=3 * hidden_dim, dtype=self.cfg.dtype, name="c_attn")(x)
     qkv = qkv.reshape(batch_size, seq_len, 3 * num_heads, self.cfg.head_dim)
     q, k, v = jnp.array_split(qkv, indices_or_sections=3, axis=2)  # (batch_size, seq_len, num_heads, head_dim)
     attn = jax.nn.dot_product_attention(q, k, v, bias=None)  # Add mask
     attn = attn.reshape((batch_size, seq_len, hidden_dim))
-    x = nnx.Dense(features=hidden_dim, dtype=self.cfg.dtype, name="c_proj")(attn)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
+    x = nn.Dense(features=hidden_dim, dtype=self.cfg.dtype, name="c_proj")(attn)
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
     return x
 
 
-class MLP(nnx.Module):
+class MLP(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array):
     hidden_dim = x.shape[-1]
-    x = nnx.Dense(features=self.cfg.mlp_expansion * hidden_dim, dtype=self.cfg.dtype, name="c_fc")(x)
-    x = nnx.gelu(x, approximate=True)
-    x = nnx.Dense(features=hidden_dim, dtype=self.cfg.dtype, name="c_proj")(x)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
+    x = nn.Dense(features=self.cfg.mlp_expansion * hidden_dim, dtype=self.cfg.dtype, name="c_fc")(x)
+    x = nn.gelu(x, approximate=True)
+    x = nn.Dense(features=hidden_dim, dtype=self.cfg.dtype, name="c_proj")(x)
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
     return x
 
 
-class TransformerBlock(nnx.Module):
+class TransformerBlock(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array, mask: jax.Array):
     residual = x  # (batch_size, seq_len, hidden_dim)
     # Attention block
-    x = nnx.LayerNorm(epsilon=self.cfg.epsilon, dtype=self.cfg.dtype)(x)
+    x = nn.LayerNorm(epsilon=self.cfg.epsilon, dtype=self.cfg.dtype)(x)
     attn_block = AttentionBlock
     if "Attn" in self.cfg.remat:
-      attn_block = nnx.remat(attn_block, prevent_cse=False)
+      attn_block = nn.remat(attn_block, prevent_cse=False)
     x = attn_block(self.cfg, name="attn")(x, mask)
     x = x + residual
     # MLP block
     mlp_block = MLP
     if "MLP" in self.cfg.remat:
-      mlp_block = nnx.remat(mlp_block, prevent_cse=False)
+      mlp_block = nn.remat(mlp_block, prevent_cse=False)
     x = mlp_block(self.cfg)(x)
     return x
 
 
-class GPTModel(nnx.Module):
+class GPTModel(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, idx: jax.Array) -> jax.Array:
     _, seq_len = idx.shape
     position = jnp.arange(0, seq_len)[None, :]  # (1, seq_len)
-    attn_mask = nnx.make_causal_mask(idx, dtype=bool)
-    pos_embed = nnx.Embed(
+    attn_mask = nn.make_causal_mask(idx, dtype=bool)
+    pos_embed = nn.Embed(
       num_embeddings=self.cfg.vocab_size, features=self.cfg.embed_size, dtype=self.cfg.dtype, name="pos_embed"
     )(position)  # (vocab_size, embed_dim) (1, seq_len) -> (1, seq_len, num_embed)
-    wte = nnx.Embed(
+    wte = nn.Embed(
       num_embeddings=self.cfg.vocab_size, features=self.cfg.embed_size, dtype=self.cfg.dtype, name="tie_embed"
     )  # (vocab_size, embed_dim)
     tok_embed = wte(idx)  # (batch_size, seq_len, num_embed)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(tok_embed + pos_embed)
-    # TODO: nnx.scan
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(tok_embed + pos_embed)
+    # TODO: nn.scan
     for i in range(self.cfg.num_layers):
       x = TransformerBlock(self.cfg, name=f"block_{i}")(x, attn_mask)
-    x = nnx.LayerNorm(self.cfg.epsilon, dtype=self.cfg.dtype, name="ln_f")(x)
+    x = nn.LayerNorm(self.cfg.epsilon, dtype=self.cfg.dtype, name="ln_f")(x)
     logits = wte.attend(x).astype(self.cfg.dtype)
     return logits
 
@@ -292,7 +289,7 @@ class GPTModel(nnx.Module):
 ## Train
 
 
-def train_step(state: TrainState, tokens: jax.Array, dropout_key: jax.random.PRNGKey) -> tuple[jax.Array, TrainState]:
+def train_step(state: TrainState, tokens: jax.Array, dropout_key: jax.Array) -> tuple[jax.Array, TrainState]:
   # dropout_key = jax.random.fold_in(dropout_key, state.step)
 
   def _loss(params: flax.core.FrozenDict) -> jax.Array:
@@ -326,7 +323,7 @@ def evaluate(state: TrainState, ds: tf.data.Dataset, batch_size: int, block_size
 
 
 def init_train_state(
-  model: nnx.Module, key: jax.random.PRNGKey, input: jax.Array, lr: Any, cfg: TrainConfig
+  model: nn.Module, key: jax.Array, input: jax.Array, lr: Any, cfg: TrainConfig
 ) -> TrainState:
   params = model.init(key, input)
   optimizer = optax.chain(
