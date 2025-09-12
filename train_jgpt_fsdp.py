@@ -1,9 +1,6 @@
 from functools import partial
 import os
 
-import flax.training.orbax_utils
-
-
 def set_xla_flags_gpu():
   flags = os.environ.get("XLA_FLAGS", "")
   flags += (
@@ -33,10 +30,6 @@ print(f"XLA flags: {os.environ.get('XLA_FLAGS', '')}")
 
 
 from typing import Any, Callable
-import flax.jax_utils
-import flax.training
-import flax.training.checkpoints
-import flax.core
 import jax
 import jax.numpy as jnp
 import jax.tree_util as tree_util
@@ -45,7 +38,7 @@ import flax
 import optax
 from flax.training import train_state as flax_train_state
 import flax.struct as fstruct
-import flax.linen as nnx
+import flax.linen as nn
 import numpy
 import dataclasses
 
@@ -97,7 +90,7 @@ class CosineDecayConfig:
 
 @static_compatible_dataclass
 class TrainConfig:
-  train_steps: int = 500
+  train_steps: int = 600 
   learning_date: float = 1e-3  # 4e-4
   num_minibatches: int = 2
   grad_clip: float = 1.0
@@ -214,10 +207,10 @@ def dot_product_attention(
   return attn_ret
 
 
-class AttentionBlock(nnx.Module):
+class AttentionBlock(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array, mask: jax.Array):
     batch_size, seq_len, _ = x.shape
     assert self.cfg.hidden_size % self.cfg.head_dim == 0
@@ -225,7 +218,7 @@ class AttentionBlock(nnx.Module):
     hidden_size = self.cfg.hidden_size
 
     dense_module = shard_module_params(
-      nnx.Dense, axis_name=self.cfg.data_axis_name, min_weight_size=self.cfg.min_weight_size
+      nn.Dense, axis_name=self.cfg.data_axis_name, min_weight_size=self.cfg.min_weight_size
     )
     qkv = dense_module(features=3 * hidden_size, dtype=self.cfg.dtype, name="c_attn")(x)
     qkv = qkv.reshape(batch_size, seq_len, 3 * num_heads, self.cfg.head_dim)
@@ -233,73 +226,73 @@ class AttentionBlock(nnx.Module):
     attn = jax.nn.dot_product_attention(q, k, v, bias=None, mask=mask)
     attn = attn.reshape((batch_size, seq_len, hidden_size))
     x = dense_module(features=self.cfg.embed_size, dtype=self.cfg.dtype, name="c_proj")(attn)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
     return x
 
 
-class MLP(nnx.Module):
+class MLP(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array):
     hidden_size = self.cfg.hidden_size
     dense_module = shard_module_params(
-      nnx.Dense, axis_name=self.cfg.data_axis_name, min_weight_size=self.cfg.min_weight_size
+      nn.Dense, axis_name=self.cfg.data_axis_name, min_weight_size=self.cfg.min_weight_size
     )
     x = dense_module(features=self.cfg.mlp_expansion * hidden_size, dtype=self.cfg.dtype, name="c_fc")(x)
-    x = nnx.gelu(x, approximate=True)  # TODO  x = nnx.silu(x1) * x2
+    x = nn.gelu(x, approximate=True)  # TODO  x = nn.silu(x1) * x2
     x = dense_module(features=self.cfg.embed_size, dtype=self.cfg.dtype, name="c_proj")(x)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(x)
     return x
 
 
-class TransformerBlock(nnx.Module):
+class TransformerBlock(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, x: jax.Array, mask: jax.Array):
     residual = x  # (batch_size, seq_len, num_embed)
     # Attention block
-    x = nnx.LayerNorm(epsilon=self.cfg.epsilon, dtype=self.cfg.dtype)(x)
+    x = nn.LayerNorm(epsilon=self.cfg.epsilon, dtype=self.cfg.dtype)(x)
     attn_block = AttentionBlock
     if "Attention" in self.cfg.remat:
-      attn_block = nnx.remat(attn_block, prevent_cse=False)
+      attn_block = nn.remat(attn_block, prevent_cse=False)
     x = attn_block(self.cfg, name="attn")(x, mask)
     x = x + residual
     # MLP block
     mlp_block = MLP
     if "MLP" in self.cfg.remat:
-      mlp_block = nnx.remat(mlp_block, prevent_cse=False)
+      mlp_block = nn.remat(mlp_block, prevent_cse=False)
     x = mlp_block(cfg=self.cfg)(x)
     return x
 
 
-class GPTModel(nnx.Module):
+class GPTModel(nn.Module):
   cfg: ModelConfig
 
-  @nnx.compact
+  @nn.compact
   def __call__(self, idx: jax.Array) -> jax.Array:
     _, seq_len = idx.shape
     position = jnp.arange(0, seq_len)[None, :]  # (1, seq_len)
-    pos_embed = nnx.Embed(
+    pos_embed = nn.Embed(
       num_embeddings=self.cfg.max_seq_len, features=self.cfg.embed_size, dtype=self.cfg.dtype, name="pos_embed"
     )(position)  # (max_seq_len, embed_dim) (1, seq_len) -> (1, seq_len, num_embed)
-    wte = nnx.Embed(
+    wte = nn.Embed(
       num_embeddings=self.cfg.vocab_size, features=self.cfg.embed_size, dtype=self.cfg.dtype, name="tie_embed"
     )  # (vocab_size, embed_dim)
     tok_embed = wte(idx)  # (batch_size, seq_len, num_embed)
-    x = nnx.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(tok_embed + pos_embed)
-    # TODO: nnx.scan
-    attn_mask = nnx.make_causal_mask(idx, dtype=jnp.bool)  # (batch_size, 1, seq_len, seq_len) - MHA
+    x = nn.Dropout(rate=self.cfg.dropout_rate, deterministic=not self.cfg.train)(tok_embed + pos_embed)
+    # TODO: nn.scan
+    attn_mask = nn.make_causal_mask(idx, dtype=jnp.bool)  # (batch_size, 1, seq_len, seq_len) - MHA
     for i in range(self.cfg.num_layers):
       x = TransformerBlock(self.cfg, name=f"block_{i}")(x, attn_mask)
-    x = nnx.LayerNorm(self.cfg.epsilon, dtype=self.cfg.dtype, name="ln_f")(x)
+    x = nn.LayerNorm(self.cfg.epsilon, dtype=self.cfg.dtype, name="ln_f")(x)
     logits = wte.attend(x).astype(self.cfg.dtype)
     return logits
 
 
 ## Sharding -- FSDP
-Parameter = jax.Array | nnx.Partitioned  # fully replicated or partioned params
+Parameter = jax.Array | nn.Partitioned  # fully replicated or partioned params
 
 
 @jax.named_scope("shard_params")
@@ -308,7 +301,7 @@ def shard_params(params: Pytree, axis_name: str, min_weight_size: int = 2**9) ->
   axis_size = jax.lax.psum(1, axis_name)
 
   def _split(x: Parameter) -> Parameter:
-    if isinstance(x, nnx.Partitioned):
+    if isinstance(x, nn.Partitioned):
       value, names = x.value, x.names
     else:  # is jax.Array
       value = x
@@ -322,7 +315,7 @@ def shard_params(params: Pytree, axis_name: str, min_weight_size: int = 2**9) ->
       for i in idx:
         if shape[i] % axis_size == 0 and names[i] is None:
           split_size = shape[i] // axis_size
-          param_sharded = nnx.Partitioned(
+          param_sharded = nn.Partitioned(
             value=jax.lax.dynamic_slice_in_dim(value, axis_idx * split_size, split_size, axis=i),
             names=names[:i] + (axis_name,) + names[i + 1 :],
           )
@@ -330,7 +323,7 @@ def shard_params(params: Pytree, axis_name: str, min_weight_size: int = 2**9) ->
       print(f"Could not shard {value.shape} {names} on axis {axis_name} ")
       return x
 
-  return jax.tree_util.tree_map(_split, params, is_leaf=lambda x: isinstance(x, nnx.Partitioned))
+  return jax.tree_util.tree_map(_split, params, is_leaf=lambda x: isinstance(x, nn.Partitioned))
 
 
 def gather_array_with_mean_grads(x: jax.Array, axis: int, axis_name: str):
@@ -350,25 +343,25 @@ def gather_array_with_mean_grads(x: jax.Array, axis: int, axis_name: str):
 @jax.named_scope("gather_params")
 def gather_params(params: Pytree, axis_name: str) -> Pytree:
   def _gather(p: Parameter) -> Parameter:
-    if isinstance(p, nnx.Partitioned) and axis_name in p.names:
+    if isinstance(p, nn.Partitioned) and axis_name in p.names:
       param_shard = p.names
       axis_shard = param_shard.index(axis_name)
       value = gather_array_with_mean_grads(p.value, axis=axis_shard, axis_name=axis_name)
       param_shard = param_shard[:axis_shard] + (None,) + param_shard[axis_shard + 1 :]
       if any([name is not None for name in param_shard]):
-        return nnx.Partitioned(value, param_shard)
+        return nn.Partitioned(value, param_shard)
       else:
         return value  # type: ignore -- only when all axis are replicated
     else:
       return p
 
-  return jax.tree_util.tree_map(_gather, params, is_leaf=lambda x: isinstance(x, nnx.Partitioned))
+  return jax.tree_util.tree_map(_gather, params, is_leaf=lambda x: isinstance(x, nn.Partitioned))
 
 
 def shard_module_params(
-  target: nnx.Module | Callable, axis_name: str, min_weight_size: int = 2**9
-) -> nnx.Module | Callable:
-  return nnx.map_variables(
+  target: nn.Module | Callable, axis_name: str, min_weight_size: int = 2**9
+) -> nn.Module | Callable:
+  return nn.map_variables(
     target,
     trans_in_fn=partial(gather_params, axis_name=axis_name),
     trans_out_fn=partial(shard_params, axis_name=axis_name, min_weight_size=min_weight_size),
@@ -381,7 +374,7 @@ def synchronize_gradients(grads: Pytree, axis_names: tuple[str, ...]) -> Pytree:
   """Synchronize gradients across devices."""
 
   def _sync_grad(g: Parameter):
-    if isinstance(g, nnx.Partitioned):
+    if isinstance(g, nn.Partitioned):
       replication_axis_names = [name for name in axis_names if name not in jax.tree_util.tree_leaves(g.names)]
       if len(replication_axis_names) == 0:  # parameters partitioned over all axes
         return g
@@ -390,7 +383,7 @@ def synchronize_gradients(grads: Pytree, axis_names: tuple[str, ...]) -> Pytree:
     else:  # parameters are replicated over all axes
       return jax.lax.pmean(g, axis_name=axis_names)
 
-  return jax.tree_util.tree_map(_sync_grad, grads, is_leaf=lambda x: isinstance(x, nnx.Partitioned))
+  return jax.tree_util.tree_map(_sync_grad, grads, is_leaf=lambda x: isinstance(x, nn.Partitioned))
 
 
 ## Train
@@ -430,7 +423,7 @@ def train_step(state: TrainState, metrics: Metrics | None, batch: Batch, cfg: Co
   return new_state, metrics  # type: ignore
 
 
-def init_train_state(rng: jax.Array, input: jax.Array, model: nnx.Module, optimizer: Any) -> TrainState:
+def init_train_state(rng: jax.Array, input: jax.Array, model: nn.Module, optimizer: Any) -> TrainState:
   init_rng, rng = jax.random.split(rng)
   variables = model.init({"params": init_rng}, input)
   params = variables.pop("params")
@@ -449,7 +442,7 @@ def contruct_optimizer(cfg: TrainConfig):
 
 
 def shard_init_train_state(
-  model: nnx.Module, optimizer: Any, init_train_state: Callable[..., Any], cfg: Config, out_specs: P | tuple[P, ...], mesh: jax.sharding.Mesh, check_vma: bool = False
+  model: nn.Module, optimizer: Any, init_train_state: Callable[..., Any], cfg: Config, out_specs: P | tuple[P, ...], mesh: jax.sharding.Mesh, check_vma: bool = False
 ) -> Callable:
   return jax.shard_map(
     partial(init_train_state, model=model, optimizer=optimizer),
@@ -463,7 +456,7 @@ def get_specs_train_state(
   sharded_init_fn: Callable, rng: jax.Array, inputs: jax.Array
 ) -> Any:  # sharded_init_fn MUST have args rng, inputs
   state_eval_shapes = jax.eval_shape(sharded_init_fn, rng, inputs)
-  state_specs = nnx.get_partition_spec(state_eval_shapes)
+  state_specs = nn.get_partition_spec(state_eval_shapes)
   return state_specs
 
 def shard_train_step(train_step: Callable, cfg: Config, state_specs: Pytree, mesh: jax.sharding.Mesh) -> Callable:
@@ -525,25 +518,30 @@ def test_train():
     donate_argnames=("state", "metrics"),
     static_argnames=("cfg",),
   )
+
+  Path("./tmp/checkpoints").mkdir(parents=True, exist_ok=True)
+  savepath = ocp.test_utils.erase_and_create_empty(Path("./tmp/checkpoints").absolute())
+  options = ocp.CheckpointManagerOptions(max_to_keep=10, save_interval_steps=500)
+  mngr = ocp.CheckpointManager(savepath, options=options)
   _, metric_shapes = jax.eval_shape(train_step_fsdp_fn, state_fsdp, None, batch)
   metrics_fsdp = jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, dtype=x.dtype), metric_shapes)
   for idx in range(cfg.train.train_steps):
     state_fsdp, metrics_fsdp = train_step_fsdp_fn(state_fsdp, metrics_fsdp, batch)
     avg_metrics = {key: num / denom for key, (num, denom) in metrics_fsdp.items()}
+    mngr.save(idx, args=ocp.args.StandardSave(state_fsdp))
     if idx % 50 == 0:
       print(f"Iteration {idx}")
       # pprint(metrics_fsdp, indent=1)
       pprint(avg_metrics, indent=1, width=120)
   # final_metrics_fsdp = jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, dtype=x.dtype), metrics_fsdp)
   # state_fsdp, final_metrics_fsdp = train_step_fsdp_fn(state_fsdp, metrics_fsdp, batch)
+  mngr.wait_until_finished()
   print("FSDP - Final metrics")
   print(metrics_fsdp)
   pprint({key: num / denom for key, (num, denom) in metrics_fsdp.items()})
-  # Save checkpoints
-  save_model_state(state_fsdp)
 
 
-def init_params(rng: jax.Array, input: jax.Array, model: nnx.Module) -> Pytree:
+def init_params(rng: jax.Array, input: jax.Array, model: nn.Module) -> Pytree:
   init_rng, rng = jax.random.split(rng)
   variables = model.init({"params": init_rng}, input)
   params = variables.pop("params")
@@ -583,7 +581,7 @@ def test_inference():
   state_fsdp = init_fsdp_fn(model_rng, batch.inputs)
   
   print("Parameters")
-  pprint(nnx.get_partition_spec(state_fsdp.params), indent=1)
+  pprint(nn.get_partition_spec(state_fsdp.params), indent=1)
   print("Parameters shapes")
   pprint(jax.tree_util.tree_map(lambda x: x.shape, jax.device_get(state_fsdp.params)))
 
@@ -591,7 +589,7 @@ def test_inference():
     model_shard_module = shard_module_params(
       GPTModel, axis_name=cfg.model.data_axis_name, min_weight_size=cfg.model.min_weight_size
     )
-    InferenceModel = nnx.map_variables(
+    InferenceModel = nn.map_variables(
       model_shard_module,
       trans_in_fn=partial(gather_params, axis_name=cfg.model.data_axis_name),
       mapped_collections="params",
@@ -603,7 +601,7 @@ def test_inference():
   inference_fn = jax.jit(
     jax.shard_map(
       run_inference,
-      in_specs=(nnx.get_partition_spec(state_fsdp.params), P(cfg.model.data_axis_name)),
+      in_specs=(nn.get_partition_spec(state_fsdp.params), P(cfg.model.data_axis_name)),
       out_specs=P(cfg.model.data_axis_name),
       mesh=mesh,
       check_vma=True,
@@ -611,8 +609,13 @@ def test_inference():
   )
   
   # Load checkpoint and run inference
-  params_ckpt = restore_model_state(params_template=state_fsdp.params)
-  logits = inference_fn(params_ckpt, batch.inputs)
+  restore_path = Path("./tmp/checkpoints")
+  assert restore_path.is_dir(), "checkpoint dir doesn't exist"
+  options = ocp.CheckpointManagerOptions(max_to_keep=10, save_interval_steps=500)
+  mngr = ocp.CheckpointManager(restore_path.absolute(), options=options)
+  abstract_state_fsdp = jax.tree_util.tree_map(ocp.utils.to_shape_dtype_struct, state_fsdp)
+  state_ckpt = mngr.restore(mngr.latest_step(), args=ocp.args.StandardRestore(abstract_state_fsdp))
+  logits = inference_fn(state_ckpt.params, batch.inputs)
   print("Logits shape:", logits.shape)
   
   # Generate text
@@ -620,22 +623,9 @@ def test_inference():
   tokenizer, encoded_prompt = encode_prompt(prompt, "gpt2")
   print(f"{prompt=}\n{encoded_prompt=}\nGenerating text....")
   generate_text_fn = partial(generate_text, cfg=cfg)
-  response = generate_text_fn(inference_fn, params_ckpt, encoded_prompt, tokenizer)
+  response = generate_text_fn(inference_fn, state_ckpt.params, encoded_prompt, tokenizer)
   print(f"Final completion:\n{response}")
 
-
-# Encoding + Decoding
-def save_model_state(state: TrainState, path: str = "./checkpoints"):
-  checkpointer = ocp.PyTreeCheckpointer()
-  state_params = state.params
-  save_args = flax.training.orbax_utils.save_args_from_target(state_params)
-  checkpointer.save(Path(path).absolute(), state_params, save_args=save_args)
-
-
-def restore_model_state(params_template: Pytree, path: str = "./checkpoints") -> Pytree:
-  checkpointer = ocp.PyTreeCheckpointer()
-  params = checkpointer.restore(Path(path).absolute(), item=params_template)
-  return params
 
 
 def encode_prompt(prompt: str, model_name: str = "gpt2"):
@@ -675,11 +665,11 @@ def generate_text(
     if next_token == eot:
       break
     generated.append(next_token)
-    print(f"\r{tokenizer.decode(start_tokens + generated)}", end="\n", flush=True)
+    # print(f"\r{tokenizer.decode(start_tokens + generated)}", end="\n", flush=True)
 
   return tokenizer.decode(start_tokens + generated)
 
 
 if __name__ == "__main__":
-  # test_train()
+  test_train()
   test_inference()
